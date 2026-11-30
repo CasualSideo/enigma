@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mario Kart 64 Online Room</title>
+<title>Enigma</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
   #game { width: 100%; aspect-ratio: 4 / 3; margin-top: 1rem; }
@@ -12,7 +12,7 @@
 </style>
 </head>
 <body>
-  <h1>Mario Kart 64 Online Room</h1>
+  <h1>Mario Kart 64 Online</h1>
 
   <div id="picker">
     <p id="intro"></p>
@@ -42,8 +42,7 @@
       ? 'You were invited to room ' + room + '. Load the same ROM the host is using.'
       : 'Load your ROM to create a room and get a link to share.';
 
-    // Returns the 3-letter game code from the ROM header if it is a Mario Kart 64 ROM.
-    // Handles the three common byte orders (.z64, .v64, .n64).
+  
     function isMarioKart64(bytes) {
       var h = Array.from(bytes.slice(0, 0x40));
       var order = h[0].toString(16) + h[1].toString(16);
