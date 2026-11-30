@@ -6,106 +6,258 @@
 <title>Enigma</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
-  #game { width: 100%; aspect-ratio: 4 / 3; margin-top: 1rem; }
+  #game, #video { width: 100%; aspect-ratio: 4 / 3; margin-top: 1rem; background: #000; }
   input[type=text] { width: 100%; padding: 0.4rem; }
   #error { color: #b00020; }
+  button { padding: 0.5rem 1rem; }
 </style>
 </head>
 <body>
   <h1>Mario Kart 64 Online</h1>
+  <p id="status"></p>
 
-  <div id="picker">
-    <p id="intro"></p>
+  <div id="host" hidden>
     <p>Select your own Mario Kart 64 ROM (.z64, .n64, .v64):
       <input type="file" id="file" accept=".z64,.n64,.v64"></p>
     <p id="error"></p>
+    <div id="share" hidden>
+      <p>Send this link to friends (up to 3). Keep this tab open and visible while you play.</p>
+      <p><input type="text" id="link" readonly></p>
+      <p id="players"></p>
+    </div>
+    <div id="game"></div>
   </div>
 
-  <div id="room" hidden>
-    <p>Share this link with friends. They must load the same ROM file.</p>
-    <p><input type="text" id="link" readonly></p>
-    <p id="steps"></p>
+  <div id="guest" hidden>
+    <button id="sound" type="button">Click to start with sound</button>
+    <video id="video" autoplay playsinline muted></video>
+    <p>Keyboard: arrow keys steer, X = A, Z = B, Q = Z trigger, E / R = L / R, Enter = Start.
+       A connected gamepad also works.</p>
   </div>
 
-  <div id="game"></div>
-
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script>
-    var NETPLAY_SERVER = 'https://netplay.emulatorjs.org';
     var DATA = 'https://cdn.emulatorjs.org/latest/data/';
 
-    var params = new URLSearchParams(location.hash.slice(1));
-    var room = params.get('room');
-    var expected = params.get('sha1');
-    var joining = !!(room && expected);
+    // Players on strict networks (some school, work or mobile connections) need a TURN relay.
+    // To add one, put it in this list: { urls: 'turn:your.server:3478', username: '...', credential: '...' }
+    var ICE_SERVERS = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ];
+    var PEER_OPTIONS = { config: { iceServers: ICE_SERVERS } };
 
-    document.getElementById('intro').textContent = joining
-      ? 'You were invited to room ' + room + '. Load the same ROM the host is using.'
-      : 'Load your ROM to create a room and get a link to share.';
+    // Input numbers sent to the emulator. Analog stick values use 32767 at full tilt.
+    var KEYS = {
+      ArrowRight: [16, 32767], ArrowLeft: [17, 32767],
+      ArrowDown: [18, 32767], ArrowUp: [19, 32767],
+      x: [0, 1], z: [1, 1], Enter: [3, 1],
+      q: [12, 1], e: [10, 1], r: [11, 1]
+    };
+    // Gamepad button -> input number
+    var PAD_BUTTONS = [[0, 0], [2, 1], [9, 3], [7, 12], [6, 12], [4, 10], [5, 11]];
 
- 
-    function isMarioKart64(bytes) {
+    var statusEl = document.getElementById('status');
+    var hostId = new URLSearchParams(location.hash.slice(1)).get('join');
+
+    // Copy the game's audio so it can be streamed. This must run before the emulator loads.
+    var audioTaps = [];
+    (function () {
+      var orig = AudioNode.prototype.connect;
+      AudioNode.prototype.connect = function (dest) {
+        var result = orig.apply(this, arguments);
+        try {
+          if (dest instanceof AudioDestinationNode) {
+            var ctx = this.context, tap = null;
+            audioTaps.forEach(function (t) { if (t.ctx === ctx) tap = t; });
+            if (!tap) { tap = { ctx: ctx, node: ctx.createMediaStreamDestination() }; audioTaps.push(tap); }
+            orig.call(this, tap.node);
+          }
+        } catch (e) {}
+        return result;
+      };
+    })();
+
+    if (hostId) startGuest(hostId); else startHost();
+
+    // ---------- Host ----------
+    function isMarioKart64(bytes, size) {
+      if (size !== 12582912) return false;
       var h = Array.from(bytes.slice(0, 0x40));
       var order = h[0].toString(16) + h[1].toString(16);
-      if (order === '8037') { /* z64: already big-endian */ }
+      if (order === '8037') {}
       else if (order === '3780') { for (var i = 0; i < 0x40; i += 2) { var t = h[i]; h[i] = h[i+1]; h[i+1] = t; } }
       else if (order === '4012') { for (var j = 0; j < 0x40; j += 4) { h.splice(j, 4, h[j+3], h[j+2], h[j+1], h[j]); } }
       else return false;
+      var title = String.fromCharCode.apply(null, h.slice(0x20, 0x2B));
       var code = String.fromCharCode(h[0x3B], h[0x3C], h[0x3D]);
-      return code === 'NKT';
+      return title === 'MARIOKART64' && code === 'NKT' && 'EPJ'.indexOf(String.fromCharCode(h[0x3E])) !== -1;
     }
 
-    function sha1(buf) {
-      return crypto.subtle.digest('SHA-1', buf).then(function (hash) {
-        return Array.from(new Uint8Array(hash)).map(function (b) {
-          return b.toString(16).padStart(2, '0');
-        }).join('');
-      });
-    }
-
-    document.getElementById('file').addEventListener('change', function (e) {
-      var file = e.target.files[0];
-      if (!file) return;
-      var error = document.getElementById('error');
-      error.textContent = '';
-
-      file.arrayBuffer().then(function (buf) {
-        if (!isMarioKart64(new Uint8Array(buf, 0, 0x40))) {
-          error.textContent = 'This is not a Mario Kart 64 ROM.';
-          return;
-        }
-        return sha1(buf).then(function (hash) {
-          if (joining && hash !== expected) {
-            error.textContent = 'This ROM does not match the host\'s file. Use the exact same ROM version.';
+    function startHost() {
+      document.getElementById('host').hidden = false;
+      document.getElementById('file').addEventListener('change', function (e) {
+        var file = e.target.files[0];
+        if (!file) return;
+        file.arrayBuffer().then(function (buf) {
+          if (!isMarioKart64(new Uint8Array(buf, 0, 0x40), buf.byteLength)) {
+            document.getElementById('error').textContent = 'This is not a valid Mario Kart 64 ROM. Use an unmodified 12 MB file.';
             return;
           }
-          if (!joining) {
-            room = Math.random().toString(36).slice(2, 8);
-            expected = hash;
-          }
-          document.getElementById('link').value =
-            location.href.split('#')[0] + '#room=' + room + '&sha1=' + hash;
-          document.getElementById('steps').textContent = joining
-            ? 'Open the Netplay menu in the player bar and join the room named ' + room + '.'
-            : 'Open the Netplay menu in the player bar and create a room named ' + room + '. Friends join it from the link.';
-          document.getElementById('room').hidden = false;
-          document.getElementById('picker').remove();
-          startGame(file);
+          document.getElementById('error').textContent = '';
+          window.EJS_player = '#game';
+          window.EJS_core = 'n64';
+          window.EJS_gameName = 'Mario Kart 64';
+          window.EJS_gameUrl = URL.createObjectURL(file);
+          window.EJS_pathtodata = DATA;
+          window.EJS_startOnLoaded = true;
+          window.EJS_onGameStart = openRoom;
+          var s = document.createElement('script');
+          s.src = DATA + 'loader.js';
+          document.body.appendChild(s);
         });
       });
-    });
+    }
 
-    function startGame(file) {
-      window.EJS_player = '#game';
-      window.EJS_core = 'n64';
-      window.EJS_gameName = 'Mario Kart 64';
-      window.EJS_gameUrl = URL.createObjectURL(file);
-      window.EJS_pathtodata = DATA;
-      window.EJS_netplayServer = NETPLAY_SERVER;
-      window.EJS_startOnLoaded = true;
+    function buildStream() {
+      var canvas = document.querySelector('#game canvas');
+      var tracks = canvas.captureStream(60).getVideoTracks();
+      tracks.forEach(function (t) { t.contentHint = 'motion'; });
+      audioTaps.forEach(function (t) { tracks = tracks.concat(t.node.stream.getAudioTracks()); });
+      return new MediaStream(tracks);
+    }
 
-      var s = document.createElement('script');
-      s.src = DATA + 'loader.js';
-      document.body.appendChild(s);
+    // Raise the video bitrate and prefer smooth frames over sharpness.
+    function tuneSender(pc) {
+      pc.getSenders().forEach(function (s) {
+        if (!s.track || s.track.kind !== 'video') return;
+        var p = s.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        p.encodings[0].maxBitrate = 6000000;
+        p.encodings[0].maxFramerate = 60;
+        p.degradationPreference = 'maintain-framerate';
+        s.setParameters(p).catch(function () {});
+      });
+    }
+
+    function openRoom() {
+      var slots = [null, null, null]; // players 2-4
+      var peer = new Peer(PEER_OPTIONS);
+
+      function showPlayers() {
+        var n = slots.filter(Boolean).length;
+        document.getElementById('players').textContent = 'Friends connected: ' + n + ' of 3';
+      }
+      function releaseAll(player) {
+        var em = window.EJS_emulator;
+        if (!em || !em.gameManager) return;
+        for (var i = 0; i < 20; i++) em.gameManager.simulateInput(player, i, 0);
+      }
+
+      peer.on('open', function (id) {
+        document.getElementById('link').value = location.href.split('#')[0] + '#join=' + id;
+        document.getElementById('share').hidden = false;
+        showPlayers();
+      });
+
+      peer.on('error', function (err) {
+        document.getElementById('error').textContent = 'Connection problem: ' + err.type;
+      });
+
+      peer.on('connection', function (conn) {
+        var slot = slots.indexOf(null);
+        if (slot === -1) { conn.close(); return; }
+        slots[slot] = conn;
+        var player = slot + 1; // emulator player index; the host is 0
+        showPlayers();
+
+        conn.on('open', function () {
+          conn.send({ player: player + 1 });
+          var call = peer.call(conn.peer, buildStream());
+          setTimeout(function () { tuneSender(call.peerConnection); }, 1500);
+        });
+        conn.on('data', function (msg) {
+          var em = window.EJS_emulator;
+          if (em && em.gameManager) em.gameManager.simulateInput(player, msg.i, msg.v);
+        });
+        conn.on('close', function () { releaseAll(player); slots[slot] = null; showPlayers(); });
+        conn.on('error', function () { releaseAll(player); slots[slot] = null; showPlayers(); });
+      });
+    }
+
+    // ---------- Guest ----------
+    function startGuest(id) {
+      document.getElementById('guest').hidden = false;
+      statusEl.textContent = 'Connecting to the host...';
+      var video = document.getElementById('video');
+      var peer = new Peer(PEER_OPTIONS);
+      var conn = null;
+
+      document.getElementById('sound').addEventListener('click', function () {
+        video.muted = false;
+        video.play();
+        this.hidden = true;
+      });
+
+      peer.on('open', function () {
+        conn = peer.connect(id, { reliable: true });
+        conn.on('data', function (msg) {
+          if (msg.player) statusEl.textContent = 'Connected. You are player ' + msg.player + '.';
+        });
+        conn.on('close', function () { statusEl.textContent = 'The host closed the room.'; });
+      });
+
+      peer.on('call', function (call) {
+        call.answer();
+        call.on('stream', function (s) {
+          video.srcObject = s;
+          call.peerConnection.getReceivers().forEach(function (r) {
+            if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+            if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+          });
+        });
+      });
+
+      peer.on('error', function () {
+        statusEl.textContent = 'Could not connect. Ask the host for a fresh link and check that their tab is still open.';
+      });
+
+      function send(i, v) { if (conn && conn.open) conn.send({ i: i, v: v }); }
+
+      function onKey(e, down) {
+        var k = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+        if (!k) return;
+        e.preventDefault();
+        send(k[0], down ? k[1] : 0);
+      }
+      window.addEventListener('keydown', function (e) { if (!e.repeat) onKey(e, true); });
+      window.addEventListener('keyup', function (e) { onKey(e, false); });
+
+      // Gamepad: send only what changed since the last check.
+      var last = {};
+      function poll() {
+        var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+        var pad = null;
+        for (var n = 0; n < pads.length; n++) if (pads[n]) { pad = pads[n]; break; }
+        if (pad) {
+          var next = {};
+          PAD_BUTTONS.forEach(function (m) {
+            var b = pad.buttons[m[0]];
+            if (b && b.pressed) next[m[1]] = 1;
+            else if (next[m[1]] === undefined) next[m[1]] = 0;
+          });
+          var x = pad.axes[0] || 0, y = pad.axes[1] || 0, dz = 0.15;
+          next[16] = x > dz ? Math.round(x * 32767) : 0;
+          next[17] = x < -dz ? Math.round(-x * 32767) : 0;
+          next[18] = y > dz ? Math.round(y * 32767) : 0;
+          next[19] = y < -dz ? Math.round(-y * 32767) : 0;
+          for (var i in next) {
+            if (last[i] !== next[i]) { send(Number(i), next[i]); last[i] = next[i]; }
+          }
+        }
+        requestAnimationFrame(poll);
+      }
+      requestAnimationFrame(poll);
     }
   </script>
 </body>
