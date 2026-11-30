@@ -31,7 +31,7 @@
 
   <script>
     var NETPLAY_SERVER = 'https://netplay.emulatorjs.org';
-    var DATA = 'https://cdn.emulatorjs.org/stable/data/';
+    var DATA = 'https://cdn.emulatorjs.org/latest/data/';
 
     var params = new URLSearchParams(location.hash.slice(1));
     var room = params.get('room');
@@ -42,7 +42,7 @@
       ? 'You were invited to room ' + room + '. Load the same ROM the host is using.'
       : 'Load your ROM to create a room and get a link to share.';
 
-  
+ 
     function isMarioKart64(bytes) {
       var h = Array.from(bytes.slice(0, 0x40));
       var order = h[0].toString(16) + h[1].toString(16);
