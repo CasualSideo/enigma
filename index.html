@@ -24,6 +24,7 @@
       <p>Send this link to friends (up to 3). Keep this tab open and visible while you play.</p>
       <p><input type="text" id="link" readonly></p>
       <p id="players"></p>
+      <p id="last"></p>
     </div>
     <div id="game"></div>
   </div>
@@ -49,13 +50,13 @@
 
     // Input numbers sent to the emulator. Analog stick values use 32767 at full tilt.
     var KEYS = {
-      ArrowRight: [16, 32767], ArrowLeft: [17, 32767],
-      ArrowDown: [18, 32767], ArrowUp: [19, 32767],
-      x: [0, 1], z: [1, 1], Enter: [3, 1],
-      q: [12, 1], e: [10, 1], r: [11, 1]
+      ArrowRight: [[16, 32767], [7, 1]], ArrowLeft: [[17, 32767], [6, 1]],
+      ArrowDown: [[18, 32767], [5, 1]], ArrowUp: [[19, 32767], [4, 1]],
+      x: [[0, 1]], z: [[1, 1]], Enter: [[3, 1]],
+      q: [[12, 1]], e: [[10, 1]], r: [[11, 1]]
     };
     // Gamepad button -> input number
-    var PAD_BUTTONS = [[0, 0], [2, 1], [9, 3], [7, 12], [6, 12], [4, 10], [5, 11]];
+    var PAD_BUTTONS = [[0, 0], [2, 1], [9, 3], [7, 12], [6, 12], [4, 10], [5, 11], [12, 4], [13, 5], [14, 6], [15, 7]];
 
     var statusEl = document.getElementById('status');
     var hostId = new URLSearchParams(location.hash.slice(1)).get('join');
@@ -178,6 +179,7 @@
         });
         conn.on('data', function (msg) {
           var em = window.EJS_emulator;
+          document.getElementById('last').textContent = 'Last input from player ' + (player + 1) + ': button ' + msg.i + ', value ' + msg.v;
           if (em && em.gameManager) em.gameManager.simulateInput(player, msg.i, msg.v);
         });
         conn.on('close', function () { releaseAll(player); slots[slot] = null; showPlayers(); });
@@ -228,7 +230,7 @@
         var k = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
         if (!k) return;
         e.preventDefault();
-        send(k[0], down ? k[1] : 0);
+        k.forEach(function (m) { send(m[0], down ? m[1] : 0); });
       }
       window.addEventListener('keydown', function (e) { if (!e.repeat) onKey(e, true); });
       window.addEventListener('keyup', function (e) { onKey(e, false); });
