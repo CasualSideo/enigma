@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mario Kart 64 Online Room</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
+  #game { width: 100%; aspect-ratio: 4 / 3; margin-top: 1rem; }
+  input[type=text] { width: 100%; padding: 0.4rem; }
+  #error { color: #b00020; }
+</style>
+</head>
+<body>
+  <h1>Mario Kart 64 Online Room</h1>
+
+  <div id="picker">
+    <p id="intro"></p>
+    <p>Select your own Mario Kart 64 ROM (.z64, .n64, .v64):
+      <input type="file" id="file" accept=".z64,.n64,.v64"></p>
+    <p id="error"></p>
+  </div>
+
+  <div id="room" hidden>
+    <p>Share this link with friends. They must load the same ROM file.</p>
+    <p><input type="text" id="link" readonly></p>
+    <p id="steps"></p>
+  </div>
+
+  <div id="game"></div>
+
+  <script>
+    var NETPLAY_SERVER = 'https://netplay.emulatorjs.org';
+    var DATA = 'https://cdn.emulatorjs.org/stable/data/';
+
+    var params = new URLSearchParams(location.hash.slice(1));
+    var room = params.get('room');
+    var expected = params.get('sha1');
+    var joining = !!(room && expected);
+
+    document.getElementById('intro').textContent = joining
+      ? 'You were invited to room ' + room + '. Load the same ROM the host is using.'
+      : 'Load your ROM to create a room and get a link to share.';
+
+    // Returns the 3-letter game code from the ROM header if it is a Mario Kart 64 ROM.
+    // Handles the three common byte orders (.z64, .v64, .n64).
+    function isMarioKart64(bytes) {
+      var h = Array.from(bytes.slice(0, 0x40));
+      var order = h[0].toString(16) + h[1].toString(16);
+      if (order === '8037') { /* z64: already big-endian */ }
+      else if (order === '3780') { for (var i = 0; i < 0x40; i += 2) { var t = h[i]; h[i] = h[i+1]; h[i+1] = t; } }
+      else if (order === '4012') { for (var j = 0; j < 0x40; j += 4) { h.splice(j, 4, h[j+3], h[j+2], h[j+1], h[j]); } }
+      else return false;
+      var code = String.fromCharCode(h[0x3B], h[0x3C], h[0x3D]);
+      return code === 'NKT';
+    }
+
+    function sha1(buf) {
+      return crypto.subtle.digest('SHA-1', buf).then(function (hash) {
+        return Array.from(new Uint8Array(hash)).map(function (b) {
+          return b.toString(16).padStart(2, '0');
+        }).join('');
+      });
+    }
+
+    document.getElementById('file').addEventListener('change', function (e) {
+      var file = e.target.files[0];
+      if (!file) return;
+      var error = document.getElementById('error');
+      error.textContent = '';
+
+      file.arrayBuffer().then(function (buf) {
+        if (!isMarioKart64(new Uint8Array(buf, 0, 0x40))) {
+          error.textContent = 'This is not a Mario Kart 64 ROM.';
+          return;
+        }
+        return sha1(buf).then(function (hash) {
+          if (joining && hash !== expected) {
+            error.textContent = 'This ROM does not match the host\'s file. Use the exact same ROM version.';
+            return;
+          }
+          if (!joining) {
+            room = Math.random().toString(36).slice(2, 8);
+            expected = hash;
+          }
+          document.getElementById('link').value =
+            location.href.split('#')[0] + '#room=' + room + '&sha1=' + hash;
+          document.getElementById('steps').textContent = joining
+            ? 'Open the Netplay menu in the player bar and join the room named ' + room + '.'
+            : 'Open the Netplay menu in the player bar and create a room named ' + room + '. Friends join it from the link.';
+          document.getElementById('room').hidden = false;
+          document.getElementById('picker').remove();
+          startGame(file);
+        });
+      });
+    });
+
+    function startGame(file) {
+      window.EJS_player = '#game';
+      window.EJS_core = 'n64';
+      window.EJS_gameName = 'Mario Kart 64';
+      window.EJS_gameUrl = URL.createObjectURL(file);
+      window.EJS_pathtodata = DATA;
+      window.EJS_netplayServer = NETPLAY_SERVER;
+      window.EJS_startOnLoaded = true;
+
+      var s = document.createElement('script');
+      s.src = DATA + 'loader.js';
+      document.body.appendChild(s);
+    }
+  </script>
+</body>
+</html>
