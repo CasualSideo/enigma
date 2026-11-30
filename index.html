@@ -13,16 +13,28 @@
 </style>
 </head>
 <body>
-  <h1>Mario Kart 64 Online</h1>
+  <h1>Enigma</h1>
   <p id="status"></p>
 
   <div id="host" hidden>
-    <p>Select your own Mario Kart 64 ROM (.z64, .n64, .v64):
+    <h2>Join a game</h2>
+    <p>Have a code from a friend?
+      <input type="text" id="code" style="width: 10rem" maxlength="200" placeholder="8-character code" autocomplete="off" spellcheck="false">
+      <button id="joinBtn" type="button">Join</button></p>
+    <p id="joinError" style="color: #b00020"></p>
+
+    <h2>Host a game</h2>
+    <h3>Supported games</h3>
+    <ul id="gamelist"></ul>
+    <p>Select your own ROM for one of these games (.z64, .n64, .v64):
       <input type="file" id="file" accept=".z64,.n64,.v64"></p>
     <p id="error"></p>
     <div id="share" hidden>
-      <p>Send this link to friends (up to 3). Keep this tab open and visible while you play.</p>
+      <p id="sharetext"></p>
       <p><input type="text" id="link" readonly></p>
+      <p><button id="copy" type="button">Copy link</button>
+         <button id="shareBtn" type="button" hidden>Share</button>
+         <span id="copied"></span></p>
       <p id="players"></p>
       <p id="last"></p>
     </div>
@@ -32,13 +44,27 @@
   <div id="guest" hidden>
     <button id="sound" type="button">Click to start with sound</button>
     <video id="video" autoplay playsinline muted></video>
-    <p>Keyboard: arrow keys steer, X = A, Z = B, Q = Z trigger, E / R = L / R, Enter = Start.
-       A connected gamepad also works.</p>
+    <p>Keyboard: arrow keys move or steer, X = A, Z = B, Q = Z trigger, E / R = L / R,
+       I J K L = C buttons, Enter = Start. A connected gamepad also works.</p>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script>
     var DATA = 'https://cdn.emulatorjs.org/latest/data/';
+
+    // Supported games. A ROM is accepted if its header game code OR title matches.
+    // Mario Kart 64 is also checked by exact file size and region.
+    var GAMES = [
+      { name: 'Mario Kart 64',        ids: ['NKT'], titles: ['MARIOKART64'],       players: 4, strict: true, size: 12582912 },
+      { name: 'GoldenEye 007',        ids: ['NGE'], titles: ['GOLDENEYE'],         players: 4 },
+      { name: 'Super Smash Bros.',    ids: ['NAL'], titles: ['SMASH BROTHERS'],    players: 4 },
+      { name: 'Mario Party',          ids: ['NMW'], titles: ['MARIOPARTY'],        players: 4, group: 'All N64 Mario Parties' },
+      { name: 'Mario Party 2',        ids: ['NMV'], titles: ['MARIOPARTY2'],       players: 4, group: 'All N64 Mario Parties' },
+      { name: 'Mario Party 3',        ids: ['NMU'], titles: ['MARIOPARTY3'],       players: 4, group: 'All N64 Mario Parties' },
+      { name: 'Diddy Kong Racing',    ids: ['NDY'], titles: ['DIDDY KONG RACING'], players: 4 },
+      { name: 'Wave Race 64',         ids: ['NWR'], titles: ['WAVE RACE 64'],      players: 2 },
+      { name: 'Mario Tennis',         ids: ['NM8'], titles: ['MARIOTENNIS'],       players: 4 }
+    ];
 
     // Players on strict networks (some school, work or mobile connections) need a TURN relay.
     // To add one, put it in this list: { urls: 'turn:your.server:3478', username: '...', credential: '...' }
@@ -48,12 +74,23 @@
     ];
     var PEER_OPTIONS = { config: { iceServers: ICE_SERVERS } };
 
-    // Input numbers sent to the emulator. Analog stick values use 32767 at full tilt.
+    // Rooms use a short random code instead of PeerJS's long default ID.
+    // The prefix keeps our codes from clashing with other apps on the shared PeerJS server.
+    var ID_PREFIX = 'enigma-';
+    function makeCode() {
+      var chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+      var bytes = new Uint8Array(8);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes).map(function (b) { return chars[b % chars.length]; }).join('');
+    }
+
+    // Input numbers sent to the emulator. Analog values use 32767 at full tilt.
     var KEYS = {
       ArrowRight: [[16, 32767], [7, 1]], ArrowLeft: [[17, 32767], [6, 1]],
       ArrowDown: [[18, 32767], [5, 1]], ArrowUp: [[19, 32767], [4, 1]],
       x: [[0, 1]], z: [[1, 1]], Enter: [[3, 1]],
-      q: [[12, 1]], e: [[10, 1]], r: [[11, 1]]
+      q: [[12, 1]], e: [[10, 1]], r: [[11, 1]],
+      l: [[20, 32767]], j: [[21, 32767]], k: [[22, 32767]], i: [[23, 32767]]
     };
     // Gamepad button -> input number
     var PAD_BUTTONS = [[0, 0], [2, 1], [9, 3], [7, 12], [6, 12], [4, 10], [5, 11], [12, 4], [13, 5], [14, 6], [15, 7]];
@@ -82,37 +119,119 @@
     if (hostId) startGuest(hostId); else startHost();
 
     // ---------- Host ----------
-    function isMarioKart64(bytes, size) {
-      if (size !== 12582912) return false;
+    // Returns the matching game for a ROM, or null. Handles .z64, .v64 and .n64 byte orders.
+    function detectGame(bytes, size) {
       var h = Array.from(bytes.slice(0, 0x40));
       var order = h[0].toString(16) + h[1].toString(16);
       if (order === '8037') {}
       else if (order === '3780') { for (var i = 0; i < 0x40; i += 2) { var t = h[i]; h[i] = h[i+1]; h[i+1] = t; } }
       else if (order === '4012') { for (var j = 0; j < 0x40; j += 4) { h.splice(j, 4, h[j+3], h[j+2], h[j+1], h[j]); } }
-      else return false;
-      var title = String.fromCharCode.apply(null, h.slice(0x20, 0x2B));
-      var code = String.fromCharCode(h[0x3B], h[0x3C], h[0x3D]);
-      return title === 'MARIOKART64' && code === 'NKT' && 'EPJ'.indexOf(String.fromCharCode(h[0x3E])) !== -1;
+      else return null;
+      var title = String.fromCharCode.apply(null, h.slice(0x20, 0x34)).trim().toUpperCase();
+      var id = String.fromCharCode(h[0x3B], h[0x3C], h[0x3D]);
+      var region = String.fromCharCode(h[0x3E]);
+
+      for (var n = 0; n < GAMES.length; n++) {
+        var g = GAMES[n];
+        var idOk = g.ids.indexOf(id) !== -1;
+        var titleOk = g.titles.some(function (x) { return title.indexOf(x) === 0; });
+        if (g.strict) {
+          if (idOk && titleOk && size === g.size && 'EPJ'.indexOf(region) !== -1) return g;
+        } else if (idOk || titleOk) {
+          return g;
+        }
+      }
+      return null;
+    }
+
+    function setupShare() {
+      var linkEl = document.getElementById('link');
+      var copied = document.getElementById('copied');
+      var shareBtn = document.getElementById('shareBtn');
+
+      function flash(text) {
+        copied.textContent = text;
+        setTimeout(function () { copied.textContent = ''; }, 2000);
+      }
+
+      document.getElementById('copy').addEventListener('click', function () {
+        var url = linkEl.value;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(function () { flash('Copied!'); },
+                                                  function () { fallbackCopy(); });
+        } else {
+          fallbackCopy();
+        }
+        function fallbackCopy() {
+          linkEl.select();
+          flash(document.execCommand('copy') ? 'Copied!' : 'Press Ctrl+C to copy');
+        }
+      });
+
+      // The Share button uses the phone or computer's own share menu, where available.
+      if (navigator.share) {
+        shareBtn.hidden = false;
+        shareBtn.addEventListener('click', function () {
+          navigator.share({ title: 'Enigma', text: 'Join my game on Enigma', url: linkEl.value })
+            .catch(function () {});
+        });
+      }
+    }
+
+    function setupJoin() {
+      var input = document.getElementById('code');
+      var errorEl = document.getElementById('joinError');
+
+      function join() {
+        var text = input.value.trim();
+        var match = text.match(/join=([^&\s]+)/); // also accepts a pasted full link
+        var code = (match ? match[1] : text).toLowerCase();
+        if (!/^[a-z0-9]{8}$/.test(code) && code.length <= 20) {
+          errorEl.textContent = 'Codes are 8 letters and numbers. Check the code and try again.';
+          return;
+        }
+        errorEl.textContent = '';
+        document.getElementById('host').hidden = true;
+        history.replaceState(null, '', '#join=' + code);
+        startGuest(code);
+      }
+
+      document.getElementById('joinBtn').addEventListener('click', join);
+      input.addEventListener('keydown', function (e) { if (e.key === 'Enter') join(); });
     }
 
     function startHost() {
       document.getElementById('host').hidden = false;
+      setupShare();
+      setupJoin();
+      var list = document.getElementById('gamelist');
+      var seen = {};
+      GAMES.forEach(function (g) {
+        var label = g.group || g.name;
+        if (seen[label]) return;
+        seen[label] = true;
+        var li = document.createElement('li');
+        li.textContent = label + ' (up to ' + g.players + ' players)';
+        list.appendChild(li);
+      });
+
       document.getElementById('file').addEventListener('change', function (e) {
         var file = e.target.files[0];
         if (!file) return;
         file.arrayBuffer().then(function (buf) {
-          if (!isMarioKart64(new Uint8Array(buf, 0, 0x40), buf.byteLength)) {
-            document.getElementById('error').textContent = 'This is not a valid Mario Kart 64 ROM. Use an unmodified 12 MB file.';
+          var game = detectGame(new Uint8Array(buf, 0, 0x40), buf.byteLength);
+          if (!game) {
+            document.getElementById('error').textContent = 'This ROM is not one of the supported games listed above.';
             return;
           }
           document.getElementById('error').textContent = '';
           window.EJS_player = '#game';
           window.EJS_core = 'n64';
-          window.EJS_gameName = 'Mario Kart 64';
+          window.EJS_gameName = game.name;
           window.EJS_gameUrl = URL.createObjectURL(file);
           window.EJS_pathtodata = DATA;
           window.EJS_startOnLoaded = true;
-          window.EJS_onGameStart = openRoom;
+          window.EJS_onGameStart = function () { openRoom(game); };
           var s = document.createElement('script');
           s.src = DATA + 'loader.js';
           document.body.appendChild(s);
@@ -141,27 +260,33 @@
       });
     }
 
-    function openRoom() {
-      var slots = [null, null, null]; // players 2-4
-      var peer = new Peer(PEER_OPTIONS);
+    function openRoom(game) {
+      var maxFriends = game.players - 1;
+      var slots = [];
+      for (var n = 0; n < maxFriends; n++) slots.push(null);
+      var code = makeCode();
+      var peer = new Peer(ID_PREFIX + code, PEER_OPTIONS);
 
       function showPlayers() {
-        var n = slots.filter(Boolean).length;
-        document.getElementById('players').textContent = 'Friends connected: ' + n + ' of 3';
+        var count = slots.filter(Boolean).length;
+        document.getElementById('players').textContent = 'Friends connected: ' + count + ' of ' + maxFriends;
       }
       function releaseAll(player) {
         var em = window.EJS_emulator;
         if (!em || !em.gameManager) return;
-        for (var i = 0; i < 20; i++) em.gameManager.simulateInput(player, i, 0);
+        for (var i = 0; i < 24; i++) em.gameManager.simulateInput(player, i, 0);
       }
 
       peer.on('open', function (id) {
-        document.getElementById('link').value = location.href.split('#')[0] + '#join=' + id;
+        document.getElementById('link').value = location.href.split('#')[0] + '#join=' + code;
+        document.getElementById('sharetext').textContent =
+          game.name + ': send this link to friends (up to ' + maxFriends + '). Keep this tab open and visible while you play.';
         document.getElementById('share').hidden = false;
         showPlayers();
       });
 
       peer.on('error', function (err) {
+        if (err.type === 'unavailable-id') { peer.destroy(); openRoom(game); return; } // code taken, try another
         document.getElementById('error').textContent = 'Connection problem: ' + err.type;
       });
 
@@ -202,11 +327,11 @@
       });
 
       peer.on('open', function () {
-        conn = peer.connect(id, { reliable: true });
+        conn = peer.connect(id.length > 20 ? id : ID_PREFIX + id, { reliable: true });
         conn.on('data', function (msg) {
           if (msg.player) statusEl.textContent = 'Connected. You are player ' + msg.player + '.';
         });
-        conn.on('close', function () { statusEl.textContent = 'The host closed the room.'; });
+        conn.on('close', function () { statusEl.textContent = 'The host closed the room, or it is full.'; });
       });
 
       peer.on('call', function (call) {
@@ -237,6 +362,11 @@
 
       // Gamepad: send only what changed since the last check.
       var last = {};
+      function stick(next, v, plus, minus) {
+        var dz = 0.15;
+        next[plus] = v > dz ? Math.round(v * 32767) : 0;
+        next[minus] = v < -dz ? Math.round(-v * 32767) : 0;
+      }
       function poll() {
         var pads = navigator.getGamepads ? navigator.getGamepads() : [];
         var pad = null;
@@ -248,11 +378,10 @@
             if (b && b.pressed) next[m[1]] = 1;
             else if (next[m[1]] === undefined) next[m[1]] = 0;
           });
-          var x = pad.axes[0] || 0, y = pad.axes[1] || 0, dz = 0.15;
-          next[16] = x > dz ? Math.round(x * 32767) : 0;
-          next[17] = x < -dz ? Math.round(-x * 32767) : 0;
-          next[18] = y > dz ? Math.round(y * 32767) : 0;
-          next[19] = y < -dz ? Math.round(-y * 32767) : 0;
+          stick(next, pad.axes[0] || 0, 16, 17);  // left stick X
+          stick(next, pad.axes[1] || 0, 18, 19);  // left stick Y
+          stick(next, pad.axes[2] || 0, 20, 21);  // right stick X (C buttons)
+          stick(next, pad.axes[3] || 0, 22, 23);  // right stick Y (C buttons)
           for (var i in next) {
             if (last[i] !== next[i]) { send(Number(i), next[i]); last[i] = next[i]; }
           }
