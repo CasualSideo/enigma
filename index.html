@@ -19,6 +19,13 @@
 </head>
 <body>
   <h1>Enigma</h1>
+  <section id="nameGate" style="max-width: 28rem; margin: 2rem auto; text-align: center;">
+    <h2>Choose your username</h2>
+    <p>This is the name your friends will see in the room.</p>
+    <input type="text" id="username" maxlength="20" placeholder="Your username" autocomplete="nickname">
+    <p id="nameError" style="color:#b00020"></p>
+    <button id="enterGame" type="button">Continue</button>
+  </section>
   <p id="status"></p>
 
   <div id="host" hidden>
@@ -54,6 +61,8 @@
          <button id="shareBtn" type="button" hidden>Share</button>
          <span id="copied"></span></p>
       <p id="players"></p>
+      <ul id="playerList"></ul>
+      <div id="voiceHost"></div>
       <p id="last"></p>
     </div>
     <div id="game"></div>
@@ -61,6 +70,9 @@
   </div>
 
   <div id="guest" hidden>
+    <p id="roomPlayers"></p>
+    <ul id="guestPlayerList"></ul>
+    <div id="voiceGuest"></div>
     <button id="sound" type="button">Click to start with sound</button>
     <video id="video" autoplay playsinline muted></video>
     <p>Keyboard: arrow keys move or steer, X = A, Z = B, Q = Z trigger, E / R = L / R,
@@ -142,6 +154,26 @@
 
     var statusEl = document.getElementById('status');
     var hostId = new URLSearchParams(location.hash.slice(1)).get('join');
+    var localUsername = '';
+
+    // Ask for a display name before opening the host or guest screen.
+    (function setupUsernameGate() {
+      var gate = document.getElementById('nameGate');
+      var input = document.getElementById('username');
+      var error = document.getElementById('nameError');
+      try { input.value = sessionStorage.getItem('enigma-username') || ''; } catch (e) {}
+      function enter() {
+        var name = input.value.trim().replace(/\\s+/g, ' ');
+        if (!name) { error.textContent = 'Please enter a username.'; input.focus(); return; }
+        if (name.length > 20) { error.textContent = 'Usernames must be 20 characters or fewer.'; return; }
+        localUsername = name;
+        try { sessionStorage.setItem('enigma-username', name); } catch (e) {}
+        gate.hidden = true;
+        if (hostId) startGuest(hostId); else startHost();
+      }
+      document.getElementById('enterGame').addEventListener('click', enter);
+      input.addEventListener('keydown', function (e) { if (e.key === 'Enter') enter(); });
+    })();
 
     // Copy the game's audio so it can be streamed. This must run before the emulator loads.
     var audioTaps = [];
@@ -162,6 +194,132 @@
     })();
 
     if (hostId) startGuest(hostId); else startHost();
+
+    // ---------- Shared voice chat ----------
+    // Voice is peer-to-peer: each player sends their mic to every other player.
+    // Incoming voice calls are answered without a mic track; each player sends their
+    // own separate outgoing call, which avoids requiring a media server.
+    function setupVoice(peer, containerId, getPeerIds, renderRoster) {
+      var root = document.getElementById(containerId);
+      var micButton = document.createElement('button');
+      var muteButton = document.createElement('button');
+      var voiceStatus = document.createElement('span');
+      var audioBox = document.createElement('div');
+      var localStream = null;
+      var outgoing = {};
+      var incoming = {};
+      var enabled = false;
+
+      micButton.type = muteButton.type = 'button';
+      micButton.textContent = '🎙️ Enable mic';
+      muteButton.textContent = 'Mute';
+      muteButton.disabled = true;
+      voiceStatus.style.marginLeft = '0.6rem';
+      voiceStatus.textContent = 'Voice chat is off';
+      audioBox.setAttribute('aria-label', 'Voice chat audio');
+      root.appendChild(micButton);
+      root.appendChild(muteButton);
+      root.appendChild(voiceStatus);
+      root.appendChild(audioBox);
+
+      function attachAudio(call, stream) {
+        if (call._enigmaAudio) return;
+        var audio = document.createElement('audio');
+        audio.autoplay = true;
+        audio.playsInline = true;
+        audio.srcObject = stream;
+        audio.style.display = 'none';
+        audioBox.appendChild(audio);
+        call._enigmaAudio = audio;
+        audio.play().catch(function () {
+          voiceStatus.textContent = 'Voice connected — click the page if audio is blocked.';
+        });
+      }
+
+      function closeOutgoing() {
+        Object.keys(outgoing).forEach(function (id) {
+          try { outgoing[id].close(); } catch (e) {}
+          delete outgoing[id];
+        });
+      }
+
+      function connectPeers() {
+        if (!enabled || !localStream || !peer || !peer.open) return;
+        getPeerIds().forEach(function (id) {
+          if (!id || id === peer.id || outgoing[id]) return;
+          try {
+            var call = peer.call(id, localStream, { metadata: { kind: 'enigma-voice' } });
+            if (!call) return;
+            outgoing[id] = call;
+            call.on('close', function () { if (outgoing[id] === call) delete outgoing[id]; });
+            call.on('error', function (err) { console.warn('[Enigma] Voice send error:', err); });
+          } catch (e) { console.warn('[Enigma] Could not start voice call:', e); }
+        });
+      }
+
+      micButton.addEventListener('click', async function () {
+        if (enabled) {
+          enabled = false;
+          if (localStream) localStream.getTracks().forEach(function (t) { t.stop(); });
+          localStream = null;
+          closeOutgoing();
+          micButton.textContent = '🎙️ Enable mic';
+          muteButton.disabled = true;
+          voiceStatus.textContent = 'Voice chat is off';
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          voiceStatus.textContent = 'Microphone access requires HTTPS or localhost.';
+          return;
+        }
+        micButton.disabled = true;
+        voiceStatus.textContent = 'Requesting microphone permission...';
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          enabled = true;
+          micButton.textContent = '🎙️ Mic on';
+          muteButton.disabled = false;
+          voiceStatus.textContent = 'Mic on — talking to the room';
+          connectPeers();
+        } catch (err) {
+          voiceStatus.textContent = err.name === 'NotAllowedError'
+            ? 'Microphone permission was denied. Allow it in your browser settings.'
+            : 'Could not start microphone: ' + err.message;
+        } finally {
+          micButton.disabled = false;
+        }
+      });
+
+      muteButton.addEventListener('click', function () {
+        if (!localStream) return;
+        var tracks = localStream.getAudioTracks();
+        var muted = tracks.length && !tracks[0].enabled;
+        tracks.forEach(function (t) { t.enabled = muted; });
+        muteButton.textContent = muted ? 'Mute' : 'Unmute';
+        voiceStatus.textContent = muted ? 'Mic on — talking to the room' : 'You are muted';
+      });
+
+      peer.on('call', function (call) {
+        if (!call.metadata || call.metadata.kind !== 'enigma-voice') return;
+        // Incoming calls carry the other player's mic. Our own mic is sent on our
+        // separate outgoing call, so answer without sending a second copy.
+        call.answer();
+        call.on('stream', function (stream) { attachAudio(call, stream); });
+        call.on('close', function () {
+          if (call._enigmaAudio) call._enigmaAudio.remove();
+          delete incoming[call.peer];
+        });
+        incoming[call.peer] = call;
+      });
+
+      return {
+        refresh: connectPeers,
+        setRoster: function (players) {
+          if (renderRoster) renderRoster(players);
+          connectPeers();
+        }
+      };
+    }
 
     // ---------- Host ----------
     // Returns the matching game for a ROM, or null. Handles .z64, .v64 and .n64 byte orders.
@@ -342,9 +500,35 @@
       var code = customCode || makeCode();
       var peer = new Peer(ID_PREFIX + code, PEER_OPTIONS);
 
+      var voice = null;
+      function roster() {
+        var people = [{ id: peer.id, username: localUsername, host: true }];
+        slots.forEach(function (c) {
+          if (c) people.push({ id: c.peer, username: c.username || 'Connecting...', host: false });
+        });
+        return people;
+      }
+      function renderPlayers(people) {
+        var list = document.getElementById('playerList');
+        list.innerHTML = '';
+        people.forEach(function (person) {
+          var li = document.createElement('li');
+          li.textContent = person.username + (person.host ? ' (host)' : '');
+          list.appendChild(li);
+        });
+      }
+      function broadcastRoster() {
+        var people = roster();
+        renderPlayers(people);
+        if (voice) voice.setRoster(people);
+        slots.forEach(function (c) {
+          if (c && c.open) c.send({ roster: people });
+        });
+      }
       function showPlayers() {
         var count = slots.filter(Boolean).length;
         document.getElementById('players').textContent = 'Friends connected: ' + count + ' of ' + maxFriends;
+        broadcastRoster();
       }
       function releaseAll(player) {
         var em = window.EJS_emulator;
@@ -374,6 +558,9 @@
         document.getElementById('sharetext').textContent =
           game.name + ': send this link to friends (up to ' + maxFriends + '). Keep this tab open and visible while you play.';
         document.getElementById('share').hidden = false;
+        voice = setupVoice(peer, 'voiceHost', function () {
+          return slots.filter(Boolean).map(function (c) { return c.peer; });
+        });
         showPlayers();
       });
 
@@ -419,15 +606,21 @@
         conn.on('open', function () {
           if (slots[slot] !== conn) return;
           conn.lastSeen = Date.now();
-          conn.send({ player: player + 1 });
-          var call = peer.call(conn.peer, buildStream());
+          conn.send({ player: player + 1, username: conn.username || 'Player ' + (player + 1) });
+          broadcastRoster();
+          var call = peer.call(conn.peer, buildStream(), { metadata: { kind: 'enigma-game' } });
           calls[slot] = call;
           setTimeout(function () { if (call.peerConnection) tuneSender(call.peerConnection); }, 1500);
         });
         conn.on('data', function (msg) {
           if (!msg || slots[slot] !== conn) return;
           conn.lastSeen = Date.now();
-          if (typeof msg.i !== 'number') return; // heartbeat
+          if (msg.hello && typeof msg.username === 'string') {
+            conn.username = msg.username.slice(0, 20);
+            broadcastRoster();
+            return;
+          }
+          if (typeof msg.i !== 'number') return; // heartbeat or room metadata
           var em = window.EJS_emulator;
           document.getElementById('last').textContent = 'Last input from player ' + (player + 1) + ': button ' + msg.i + ', value ' + msg.v;
           if (em && em.gameManager) em.gameManager.simulateInput(player, msg.i, msg.v);
@@ -462,6 +655,19 @@
       statusEl.textContent = 'Connecting to the host...';
       var video = document.getElementById('video');
       var peer = null, conn = null, idRetries = 0, retryTimer = null, slowTimer = null;
+      var currentRoster = [];
+      var voice = null;
+
+      function renderGuestRoster(people) {
+        var list = document.getElementById('guestPlayerList');
+        list.innerHTML = '';
+        document.getElementById('roomPlayers').textContent = 'Players in room: ' + people.length;
+        people.forEach(function (person) {
+          var li = document.createElement('li');
+          li.textContent = person.username + (person.host ? ' (host)' : '');
+          list.appendChild(li);
+        });
+      }
 
       document.getElementById('sound').addEventListener('click', function () {
         video.muted = false;
@@ -489,12 +695,20 @@
         }, 15000);
         c.on('open', function () {
           console.info('[Enigma] Data connection established with host:', target);
-          if (conn === c) setStatus('Connected to host. Waiting for the video...');
+          if (conn === c) {
+            setStatus('Connected to host. Waiting for the video...');
+            c.send({ hello: true, username: localUsername });
+          }
         });
         c.on('data', function (msg) {
           if (conn !== c || !msg) return;
           if (msg.player) setStatus('Connected. You are player ' + msg.player + '.');
           if (msg.full) setStatus('This room is full. Will keep trying until a spot opens...');
+          if (msg.roster) {
+            currentRoster = msg.roster;
+            renderGuestRoster(currentRoster);
+            if (voice) voice.setRoster(currentRoster);
+          }
         });
         c.on('close', function () {
           if (conn !== c) return;
@@ -520,11 +734,16 @@
         connectToHost();
       });
 
+        voice = setupVoice(p, 'voiceGuest', function () {
+          return currentRoster.map(function (person) { return person.id; });
+        }, renderGuestRoster);
+
         p.on('call', function (call) {
+          if (call.metadata && call.metadata.kind === 'enigma-voice') return; // handled by setupVoice
           call.answer();
           call.on('stream', function (s) {
             video.srcObject = s;
-            call.peerConnection.getReceivers().forEach(function (r) {
+            if (call.peerConnection) call.peerConnection.getReceivers().forEach(function (r) {
               if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
               if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
             });
