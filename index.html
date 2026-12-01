@@ -10,6 +10,11 @@
   input[type=text] { width: 100%; padding: 0.4rem; }
   #error { color: #b00020; }
   button { padding: 0.5rem 1rem; }
+  h1 { text-align: center; }
+  #start { display: flex; flex-direction: column; align-items: center; justify-content: center;
+           min-height: 50vh; text-align: center; }
+  #start[hidden] { display: none; }
+  #start button { padding: 0.8rem 2rem; font-size: 1.1rem; margin: 0 0.4rem; }
 </style>
 </head>
 <body>
@@ -17,12 +22,23 @@
   <p id="status"></p>
 
   <div id="host" hidden>
+    <div id="start">
+      <h2>What would you like to do?</h2>
+      <p><button id="chooseHost" type="button">Host a game</button>
+         <button id="chooseJoin" type="button">Join a game</button></p>
+    </div>
+
+    <div id="joinPanel" hidden>
+    <p><button id="backJoin" type="button">&larr; Back</button></p>
     <h2>Join a game</h2>
     <p>Have a code from a friend?
       <input type="text" id="code" style="width: 10rem" maxlength="200" placeholder="game code" autocomplete="off" spellcheck="false">
       <button id="joinBtn" type="button">Join</button></p>
     <p id="joinError" style="color: #b00020"></p>
+    </div>
 
+    <div id="hostPanel" hidden>
+    <p><button id="backHost" type="button">&larr; Back</button></p>
     <h2>Host a game</h2>
     <p>Pick your own game code (optional, 4 to 12 letters or numbers):
       <input type="text" id="customCode" style="width: 10rem" maxlength="12" placeholder="leave blank for random" autocomplete="off" spellcheck="false"></p>
@@ -41,6 +57,7 @@
       <p id="last"></p>
     </div>
     <div id="game"></div>
+    </div>
   </div>
 
   <div id="guest" hidden>
@@ -202,8 +219,31 @@
       input.addEventListener('keydown', function (e) { if (e.key === 'Enter') join(); });
     }
 
+    // The start screen: choose between hosting and joining.
+    function setupStart() {
+      var start = document.getElementById('start');
+      var joinPanel = document.getElementById('joinPanel');
+      var hostPanel = document.getElementById('hostPanel');
+      function show(which) {
+        start.hidden = which !== 'start';
+        joinPanel.hidden = which !== 'join';
+        hostPanel.hidden = which !== 'host';
+      }
+      document.getElementById('chooseHost').addEventListener('click', function () { show('host'); });
+      document.getElementById('chooseJoin').addEventListener('click', function () {
+        show('join');
+        document.getElementById('code').focus();
+      });
+      document.getElementById('backJoin').addEventListener('click', function () {
+        document.getElementById('joinError').textContent = '';
+        show('start');
+      });
+      document.getElementById('backHost').addEventListener('click', function () { show('start'); });
+    }
+
     function startHost() {
       document.getElementById('host').hidden = false;
+      setupStart();
       setupShare();
       setupJoin();
       var list = document.getElementById('gamelist');
@@ -233,6 +273,7 @@
           }
           document.getElementById('error').textContent = '';
           document.getElementById('customCode').disabled = true;
+          document.getElementById('backHost').hidden = true; // can't go back once a game is loading
           window.EJS_player = '#game';
           window.EJS_core = 'n64';
           window.EJS_gameName = game.name;
