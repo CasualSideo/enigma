@@ -19,11 +19,13 @@
   <div id="host" hidden>
     <h2>Join a game</h2>
     <p>Have a code from a friend?
-      <input type="text" id="code" style="width: 10rem" maxlength="200" placeholder="8-character code" autocomplete="off" spellcheck="false">
+      <input type="text" id="code" style="width: 10rem" maxlength="200" placeholder="game code" autocomplete="off" spellcheck="false">
       <button id="joinBtn" type="button">Join</button></p>
     <p id="joinError" style="color: #b00020"></p>
 
     <h2>Host a game</h2>
+    <p>Pick your own game code (optional, 4 to 12 letters or numbers):
+      <input type="text" id="customCode" style="width: 10rem" maxlength="12" placeholder="leave blank for random" autocomplete="off" spellcheck="false"></p>
     <h3>Supported games</h3>
     <ul id="gamelist"></ul>
     <p>Select your own ROM for one of these games (.z64, .n64, .v64):
@@ -186,8 +188,8 @@
         var text = input.value.trim();
         var match = text.match(/join=([^&\s]+)/); // also accepts a pasted full link
         var code = (match ? match[1] : text).toLowerCase();
-        if (!/^[a-z0-9]{8}$/.test(code) && code.length <= 20) {
-          errorEl.textContent = 'Codes are 8 letters and numbers. Check the code and try again.';
+        if (!/^[a-z0-9]{4,12}$/.test(code) && code.length <= 20) {
+          errorEl.textContent = 'Codes are 4 to 12 letters and numbers. Check the code and try again.';
           return;
         }
         errorEl.textContent = '';
@@ -224,14 +226,20 @@
             document.getElementById('error').textContent = 'This ROM is not one of the supported games listed above.';
             return;
           }
+          var customCode = document.getElementById('customCode').value.trim().toLowerCase();
+          if (customCode && !/^[a-z0-9]{4,12}$/.test(customCode)) {
+            document.getElementById('error').textContent = 'Game codes must be 4 to 12 letters and numbers (no spaces or symbols).';
+            return;
+          }
           document.getElementById('error').textContent = '';
+          document.getElementById('customCode').disabled = true;
           window.EJS_player = '#game';
           window.EJS_core = 'n64';
           window.EJS_gameName = game.name;
           window.EJS_gameUrl = URL.createObjectURL(file);
           window.EJS_pathtodata = DATA;
           window.EJS_startOnLoaded = true;
-          window.EJS_onGameStart = function () { openRoom(game); };
+          window.EJS_onGameStart = function () { openRoom(game, customCode); };
           var s = document.createElement('script');
           s.src = DATA + 'loader.js';
           document.body.appendChild(s);
@@ -260,11 +268,11 @@
       });
     }
 
-    function openRoom(game) {
+    function openRoom(game, customCode) {
       var maxFriends = game.players - 1;
-      var slots = [];
-      for (var n = 0; n < maxFriends; n++) slots.push(null);
-      var code = makeCode();
+      var slots = [], calls = [];
+      for (var n = 0; n < maxFriends; n++) { slots.push(null); calls.push(null); }
+      var code = customCode || makeCode();
       var peer = new Peer(ID_PREFIX + code, PEER_OPTIONS);
 
       function showPlayers() {
@@ -276,6 +284,23 @@
         if (!em || !em.gameManager) return;
         for (var i = 0; i < 24; i++) em.gameManager.simulateInput(player, i, 0);
       }
+      // Free a slot and close whatever is still attached to it.
+      function dropSlot(slot) {
+        var old = slots[slot];
+        slots[slot] = null;
+        if (calls[slot]) { try { calls[slot].close(); } catch (e) {} calls[slot] = null; }
+        if (old) { try { old.close(); } catch (e) {} }
+        releaseAll(slot + 1);
+      }
+
+      // Friends send a heartbeat every few seconds. If one goes silent (closed laptop,
+      // lost wifi, refreshed page) their spot is freed instead of staying taken.
+      var sweep = setInterval(function () {
+        slots.forEach(function (c, i) {
+          if (c && Date.now() - c.lastSeen > 15000) dropSlot(i);
+        });
+        showPlayers();
+      }, 3000);
 
       peer.on('open', function (id) {
         document.getElementById('link').value = location.href.split('#')[0] + '#join=' + code;
@@ -285,40 +310,90 @@
         showPlayers();
       });
 
+      // If the connection to the PeerJS server drops, new friends can't find us. Reconnect.
+      peer.on('disconnected', function () {
+        if (!peer.destroyed) { try { peer.reconnect(); } catch (e) {} }
+      });
+
       peer.on('error', function (err) {
-        if (err.type === 'unavailable-id') { peer.destroy(); openRoom(game); return; } // code taken, try another
+        if (err.type === 'unavailable-id') { // code taken
+          clearInterval(sweep);
+          peer.destroy();
+          if (customCode) {
+            document.getElementById('error').textContent = 'The code "' + customCode + '" is already in use, so a random code was used instead.';
+          }
+          openRoom(game); // try a random one
+          return;
+        }
         document.getElementById('error').textContent = 'Connection problem: ' + err.type;
       });
 
       peer.on('connection', function (conn) {
-        var slot = slots.indexOf(null);
-        if (slot === -1) { conn.close(); return; }
+        // The same friend coming back (for example after a refresh) gets their old spot back.
+        var slot = -1;
+        for (var s = 0; s < slots.length; s++) if (slots[s] && slots[s].peer === conn.peer) slot = s;
+        if (slot !== -1) dropSlot(slot); else slot = slots.indexOf(null);
+
+        if (slot === -1) {
+          // Room is full: say so, so the guest isn't left waiting forever.
+          conn.on('open', function () {
+            conn.send({ full: true });
+            setTimeout(function () { conn.close(); }, 500);
+          });
+          return;
+        }
+
+        conn.lastSeen = Date.now();
         slots[slot] = conn;
         var player = slot + 1; // emulator player index; the host is 0
         showPlayers();
 
         conn.on('open', function () {
+          if (slots[slot] !== conn) return;
+          conn.lastSeen = Date.now();
           conn.send({ player: player + 1 });
           var call = peer.call(conn.peer, buildStream());
-          setTimeout(function () { tuneSender(call.peerConnection); }, 1500);
+          calls[slot] = call;
+          setTimeout(function () { if (call.peerConnection) tuneSender(call.peerConnection); }, 1500);
         });
         conn.on('data', function (msg) {
+          if (!msg || slots[slot] !== conn) return;
+          conn.lastSeen = Date.now();
+          if (typeof msg.i !== 'number') return; // heartbeat
           var em = window.EJS_emulator;
           document.getElementById('last').textContent = 'Last input from player ' + (player + 1) + ': button ' + msg.i + ', value ' + msg.v;
           if (em && em.gameManager) em.gameManager.simulateInput(player, msg.i, msg.v);
         });
-        conn.on('close', function () { releaseAll(player); slots[slot] = null; showPlayers(); });
-        conn.on('error', function () { releaseAll(player); slots[slot] = null; showPlayers(); });
+        function gone() {
+          if (slots[slot] !== conn) return; // already replaced by a newer connection
+          dropSlot(slot);
+          showPlayers();
+        }
+        conn.on('close', gone);
+        conn.on('error', gone);
       });
     }
 
     // ---------- Guest ----------
+    // Each browser tab keeps the same peer ID across refreshes, so the host sees a returning
+    // friend instead of a brand new one.
+    function guestPeerId(room) {
+      var key = 'enigma-guest-' + room;
+      try { var saved = sessionStorage.getItem(key); if (saved) return saved; } catch (e) {}
+      var id = ID_PREFIX + 'g' + makeCode();
+      try { sessionStorage.setItem(key, id); } catch (e) {}
+      return id;
+    }
+    function forgetGuestId(room) {
+      try { sessionStorage.removeItem('enigma-guest-' + room); } catch (e) {}
+    }
+
     function startGuest(id) {
+      var target = id.length > 20 ? id : ID_PREFIX + id;
       document.getElementById('guest').hidden = false;
       statusEl.textContent = 'Connecting to the host...';
       var video = document.getElementById('video');
-      var peer = new Peer(PEER_OPTIONS);
-      var conn = null;
+      var peer = null, conn = null, idRetries = 0, retryTimer = null, slowTimer = null;
 
       document.getElementById('sound').addEventListener('click', function () {
         video.muted = false;
@@ -326,30 +401,91 @@
         this.hidden = true;
       });
 
-      peer.on('open', function () {
-        conn = peer.connect(id.length > 20 ? id : ID_PREFIX + id, { reliable: true });
-        conn.on('data', function (msg) {
-          if (msg.player) statusEl.textContent = 'Connected. You are player ' + msg.player + '.';
-        });
-        conn.on('close', function () { statusEl.textContent = 'The host closed the room, or it is full.'; });
-      });
+      function setStatus(t) { statusEl.textContent = t; }
 
-      peer.on('call', function (call) {
-        call.answer();
-        call.on('stream', function (s) {
-          video.srcObject = s;
-          call.peerConnection.getReceivers().forEach(function (r) {
-            if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
-            if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+      function retryConnect(delay) {
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(function () { if (peer && peer.open) connectToHost(); }, delay);
+      }
+
+      function connectToHost() {
+        if (conn) { try { conn.close(); } catch (e) {} }
+        var c = peer.connect(target, { reliable: true });
+        conn = c;
+        clearTimeout(slowTimer);
+        slowTimer = setTimeout(function () {
+          if (conn === c && !c.open) {
+            setStatus('Still trying to reach the host. Check that their tab is open. ' +
+                      'On strict networks (school, work, some mobile) a TURN server may be needed.');
+          }
+        }, 15000);
+        c.on('open', function () { if (conn === c) setStatus('Connected. Waiting for the video...'); });
+        c.on('data', function (msg) {
+          if (conn !== c || !msg) return;
+          if (msg.player) setStatus('Connected. You are player ' + msg.player + '.');
+          if (msg.full) setStatus('This room is full. Will keep trying until a spot opens...');
+        });
+        c.on('close', function () {
+          if (conn !== c) return;
+          if (!/full/.test(statusEl.textContent)) setStatus('Lost connection to the host. Reconnecting...');
+          retryConnect(3000);
+        });
+        c.on('error', function () {
+          if (conn !== c) return;
+          setStatus('Connection error. Retrying...');
+          retryConnect(3000);
+        });
+      }
+
+      function openPeer() {
+        var p = new Peer(guestPeerId(target), PEER_OPTIONS);
+        peer = p;
+
+        p.on('open', function () { idRetries = 0; connectToHost(); });
+
+        p.on('call', function (call) {
+          call.answer();
+          call.on('stream', function (s) {
+            video.srcObject = s;
+            call.peerConnection.getReceivers().forEach(function (r) {
+              if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+              if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+            });
           });
         });
-      });
 
-      peer.on('error', function () {
-        statusEl.textContent = 'Could not connect. Ask the host for a fresh link and check that their tab is still open.';
-      });
+        p.on('disconnected', function () {
+          if (!p.destroyed) { try { p.reconnect(); } catch (e) {} }
+        });
+
+        p.on('error', function (err) {
+          if (err.type === 'unavailable-id') {
+            // Our ID from before the refresh is still registered. Wait a moment for it to clear.
+            p.destroy();
+            idRetries++;
+            if (idRetries > 5) forgetGuestId(target); // give up on it and use a fresh ID
+            setStatus('Reconnecting...');
+            setTimeout(openPeer, 1000);
+          } else if (err.type === 'peer-unavailable') {
+            setStatus('Host not found. Retrying... (ask for a fresh link if this keeps happening)');
+            retryConnect(3000);
+          } else {
+            setStatus('Could not connect (' + err.type + '). Ask the host for a fresh link and check that their tab is still open.');
+          }
+        });
+      }
+      openPeer();
 
       function send(i, v) { if (conn && conn.open) conn.send({ i: i, v: v }); }
+
+      // Heartbeat so the host can tell we are still here.
+      setInterval(function () { if (conn && conn.open) conn.send({ hb: 1 }); }, 3000);
+
+      // Say goodbye on refresh/close so the host frees the spot immediately.
+      window.addEventListener('pagehide', function () {
+        try { if (peer) peer.destroy(); } catch (e) {}
+      });
+      window.addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });
 
       function onKey(e, down) {
         var k = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
